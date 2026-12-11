@@ -1,5 +1,6 @@
 import asyncio
 import difflib
+import hashlib
 import os
 import re
 import time
@@ -50,15 +51,78 @@ SPAM_PATTERNS = [
     # Сервисы пополнения и рекламные маркетплейсы ключей/игр
     r'ggsel', r'карт[аыу]\s+пополнен[ия]', r'сервис[а-яё]*\s+пополнен[ия]',
     r'пополн[иеить]{2,5}\s+(?:steam|стим|баланс|кошелек|кошелёк|аккаунт[а-яё]*)',
-    r'залетайте\s+на\s+\S+\s+за\s+(?:игр[оойу]|ключ[а-яё]*|карт[аыу]|пополнени[а-яё]*)'
+    r'залетайте\s+на\s+\S+\s+за\s+(?:игр[оойу]|ключ[а-яё]*|карт[аыу]|пополнени[а-яё]*)',
+    # Сбер и сервисы/продукты экосистемы Сбера
+    r'\bсбер[а-яё]*\b', r'\bсбербанк[а-яё]*\b', r'\bсберпрайм[а-яё]*\b', r'\bсбербум\b',
+    r'\bсбермаркет[а-яё]*\b', r'\bсберлогистик[а-яё]*\b', r'\bкупер[а-яё]*\b',
+    r'технологиями\s+сбера', r'терминал\s+нео\b', r'умное\s+кольцо',
+    # MAX (мессенджер / платформа)
+    r'(?:в|на|через|скачать|установить|подписывайтесь\s+на\s+.{0,30}\s+в)\s+max\b',
+    r'(?:в|на|через|скачать|установить|подписывайтесь\s+на\s+.{0,30}\s+в)\s+макс[а-яё]*\b',
+    r'\bмессенджер\s+max\b|\bмессенджер\s+макс\b|\bmax\.ru\b',
+    # ВК / ВКонтакте / VK
+    r'\bвконтакте\b', r'\bвк\b', r'\bvk\s+(?:видео|клипы|плей|play|музыка|мессенджер|звонки|id)\b',
+    r'\bvk\.com\b|\bvkvideo\.ru\b|\bvk\.ru\b',
+    # МТС и сервисы МТС
+    r'\bмтс[а-яё]*\b', r'\bkion\b|\bкион\b',
+    # Яндекс и сервисы Яндекса
+    r'\bяндекс[а-яё]*\b', r'\byandex\b', r'\bкинопоиск[а-яё]*\b', r'\bалис[аеуой]\b',
+    # Другие банки, финтех и маркетплейсы
+    r'\bт-?банк[а-яё]*\b', r'\bтинькофф[а-яё]*\b', r'\bальфа-?банк[а-яё]*\b',
+    r'\bвтб\b', r'\bгазпромбанк[а-яё]*\b', r'\bрайффайзен[а-яё]*\b', r'\bсовкомбанк[а-яё]*\b',
+    r'\bозон\s+банк\b|\bozon\b|\bозон[а-яё]*\b', r'\bwildberries\b|\bвб\b',
+    r'\bкредитн[а-яё]*\s+карт[а-яё]*\b|\bдебетов[а-яё]*\s+карт[а-яё]*\b|\bрассрочк[аиу]\b|\bкэшбэк[а-яё]*\b|\bкешбэк[а-яё]*\b',
+    # Нативные промо-конструкции сервисов и брендов
+    r'наши\s+технологии\s+давно\s+вышли', r'хочу\s+попробовать\s+всё\s+и\s+сразу',
+    r'протестировать\s+в\s+первую\s+очередь', r'подписывайтесь\s+на\s+\S+\s+в\s+(?:max|макс|вк|vk|дзен)'
 ]
 
 SENT_POSTS_HISTORY = []
-DUPLICATE_TIME_WINDOW = 3 * 60 * 60  # 3 часа
-SIMILARITY_THRESHOLD = 0.78          # Порог схожести текста (78%)
+DUPLICATE_TIME_WINDOW = 6 * 60 * 60  # 6 часов
+SIMILARITY_THRESHOLD = 0.72          # Базовый порог схожести
+SHORT_TEXT_THRESHOLD = 0.56          # Мягкий порог для коротких заголовков (2-6 слов)
 
 ACTIVE_SOURCES = list(SOURCE_CHANNELS)
 ALBUM_DELAY = 1.5
+
+# Нормализация частых синонимов и словоформ в новостях
+SYNONYM_REPLACEMENTS = [
+    (r'\b(анонс[а-яё]*|анонсир[а-яё]*|представ[а-яё]*|показа[а-яё]*|раскры[а-яё]*|заанонс[а-яё]*)\b', 'анонс'),
+    (r'\b(побед[а-яё]*|победи[а-яё]*|выигр[а-яё]*|взял[аиоы]?|получи[а-яё]*|триумф[а-яё]*|забра[а-яё]*)\b', 'награда'),
+    (r'\b(номинац[а-яё]*|наград[а-яё]*|преми[а-яё]*|the game awards|tga)\b', 'номинация'),
+    (r'\b(режисс[а-яё]*|режиссура[а-яё]*)\b', 'режиссура'),
+    (r'\b(ремейк[а-яё]*|remake[a-яё]*|переиздан[а-яё]*|ремастер[а-яё]*|remaster[а-яё]*)\b', 'ремейк'),
+    (r'\b(игр[а-яё]*|игрово[а-яё]*|гейм[а-яё]*|game[s]?)\b', 'игра'),
+    (r'\b(выход[а-яё]*|выйд[а-яё]*|релиз[а-яё]*|стартова[а-яё]*|запуст[а-яё]*)\b', 'релиз'),
+    (r'\b(разработ[а-яё]*|создател[а-яё]*|студи[а-яё]*)\b', 'студия'),
+    (r'\b(персонаж[а-яё]*|геро[а-яё]*)\b', 'персонаж'),
+    (r'\b(отдельн[а-яё]*|собственн[а-яё]*|сольн[а-яё]*)\b', 'отдельный'),
+]
+
+STOP_WORDS = {
+    'и', 'в', 'во', 'не', 'что', 'он', 'на', 'я', 'с', 'со', 'как', 'а', 'то',
+    'все', 'но', 'да', 'ты', 'к', 'у', 'же', 'вы', 'за', 'бы', 'по', 'только',
+    'ее', 'мне', 'было', 'вот', 'от', 'меня', 'еще', 'нет', 'о', 'из', 'ему',
+    'теперь', 'когда', 'даже', 'ру', 'the', 'a', 'an', 'in', 'to', 'is', 'of', 'for',
+    'свою', 'своя', 'свой', 'свои', 'его', 'их', 'этого', 'этой', 'этот', 'эти',
+    'будет', 'будут', 'быть', 'уже', 'про', 'около', 'после', 'перед', 'над', 'под'
+}
+
+
+def _stem_token(word: str) -> str:
+    """Грубый стеммер для русских и английских слов без внешних библиотек."""
+    if len(word) <= 3:
+        return word
+    if re.fullmatch(r'[a-z0-9_]+', word):
+        word = re.sub(r'(ing|ed|es|s)$', '', word)
+        return word if len(word) >= 2 else word
+    # Русские окончания прилагательных/причастий/существительных/глаголов
+    word = re.sub(
+        r'(ами|ями|ого|его|ому|ему|ыми|ими|ая|яя|ое|ее|ые|ие|ую|юю|ой|ей|ом|ем|ам|ям|ах|ях|у|ю|о|е|и|ы|а|я)$',
+        '',
+        word
+    )
+    return word if len(word) >= 2 else word
 
 
 def _utf16_len(s: str) -> int:
@@ -78,24 +142,106 @@ def _py_to_utf16_index(s: str, py_index: int) -> int:
     return _utf16_len(s[:py_index])
 
 
-def normalize_text(text: str) -> str:
-    if not text:
-        return ""
+def build_post_signature(text: str, media_list=None) -> dict:
+    """Формирует текстовый и медиа-отпечаток поста для поиска смысловых дублей."""
+    raw = text or ""
+    cleaned = raw.lower()
+    cleaned = re.sub(r'https?://\S+|www\.\S+', ' ', cleaned)
+    cleaned = re.sub(r'@\w+', ' ', cleaned)
+    cleaned = cleaned.replace('ё', 'е')
 
-    text = text.lower()
-    text = re.sub(r'https?://\S+|www\.\S+', '', text)
-    text = re.sub(r'@\w+', '', text)
-    text = re.sub(r'[^\w\s]', '', text)
+    # Выделяем числа и важные латинские/числовые сущности (например, "gta 6", "star wars", "kotor")
+    entities = set(re.findall(r'\b[a-z]{2,}(?:\s+\d+|\d+)?\b', cleaned))
+    numbers = set(re.findall(r'\b\d+\b', cleaned))
 
-    words = text.split()
-    stop_words = {
-        'и', 'в', 'во', 'не', 'что', 'он', 'на', 'я', 'с', 'со', 'как', 'а', 'то',
-        'все', 'но', 'да', 'ты', 'к', 'у', 'же', 'вы', 'за', 'бы', 'по', 'только',
-        'ее', 'мне', 'было', 'вот', 'от', 'меня', 'еще', 'нет', 'о', 'из', 'ему',
-        'теперь', 'когда', 'даже', 'ру', 'the', 'a', 'an', 'in', 'to', 'is', 'of', 'for'
+    for pat, repl in SYNONYM_REPLACEMENTS:
+        cleaned = re.sub(pat, f' {repl} ', cleaned)
+
+    cleaned = re.sub(r'[^\w\s]', ' ', cleaned)
+    words = [w for w in cleaned.split() if w not in STOP_WORDS and len(w) > 1]
+    stems = [_stem_token(w) for w in words]
+    stems = [s for s in stems if len(s) >= 2]
+
+    norm_str = " ".join(stems)
+    token_set = set(stems)
+    bigrams = {f"{stems[i]}_{stems[i+1]}" for i in range(len(stems) - 1)}
+
+    media_hashes = set()
+    if media_list:
+        for m in media_list:
+            if not m:
+                continue
+            try:
+                if isinstance(m, types.MessageMediaPhoto) and m.photo:
+                    media_hashes.add(f"photo:{m.photo.id}")
+                elif isinstance(m, types.MessageMediaDocument) and m.document:
+                    media_hashes.add(f"doc:{m.document.id}")
+                else:
+                    digest = hashlib.md5(repr(m).encode('utf-8', errors='ignore')).hexdigest()[:12]
+                    media_hashes.add(f"other:{digest}")
+            except Exception:
+                pass
+
+    return {
+        'norm_str': norm_str,
+        'tokens': token_set,
+        'bigrams': bigrams,
+        'entities': entities,
+        'numbers': numbers,
+        'word_count': len(stems),
+        'media_hashes': media_hashes,
     }
-    filtered_words = [w for w in words if w not in stop_words and len(w) > 2]
-    return " ".join(filtered_words)
+
+
+def normalize_text(text: str) -> str:
+    """Оставлено для совместимости с остальным кодом."""
+    return build_post_signature(text)['norm_str']
+
+
+def _calc_similarity(sig_a: dict, sig_b: dict) -> float:
+    a_str = sig_a['norm_str']
+    b_str = sig_b['norm_str']
+    if not a_str or not b_str:
+        return 0.0
+
+    seq_ratio = difflib.SequenceMatcher(None, a_str, b_str).ratio()
+
+    tokens_a = sig_a['tokens']
+    tokens_b = sig_b['tokens']
+    if tokens_a and tokens_b:
+        inter = len(tokens_a & tokens_b)
+        union = len(tokens_a | tokens_b)
+        jaccard = inter / union if union else 0.0
+        # Доля перекрытия меньшего набора слов — хорошо ловит короткий заголовок внутри длинного поста
+        containment = inter / min(len(tokens_a), len(tokens_b))
+    else:
+        jaccard = 0.0
+        containment = 0.0
+
+    bg_a = sig_a['bigrams']
+    bg_b = sig_b['bigrams']
+    if bg_a and bg_b:
+        bg_sim = len(bg_a & bg_b) / len(bg_a | bg_b)
+    else:
+        bg_sim = jaccard
+
+    # Бонус за совпадение сущностей/цифр (например, "gta", "6", "леголас", "knights", "republic")
+    ent_a = sig_a['entities'] | sig_a['numbers']
+    ent_b = sig_b['entities'] | sig_b['numbers']
+    ent_bonus = 0.0
+    if ent_a and ent_b:
+        ent_overlap = len(ent_a & ent_b) / min(len(ent_a), len(ent_b))
+        if ent_overlap >= 0.6 and containment >= 0.45:
+            ent_bonus = 0.12
+
+    score = (
+        seq_ratio * 0.35
+        + jaccard * 0.30
+        + containment * 0.20
+        + bg_sim * 0.15
+        + ent_bonus
+    )
+    return min(1.0, max(seq_ratio, score))
 
 
 def _cleanup_old_history():
@@ -107,29 +253,47 @@ def _cleanup_old_history():
     ]
 
 
-def is_duplicate_post(text_for_check: str) -> bool:
+def is_duplicate_post(text_for_check: str, media_list=None) -> bool:
     _cleanup_old_history()
-    norm_new = normalize_text(text_for_check)
+    sig_new = build_post_signature(text_for_check, media_list=media_list)
 
-    if not norm_new or len(norm_new.split()) < 6:
+    if sig_new['word_count'] < 2 and not sig_new['media_hashes']:
         return False
 
+    is_short = sig_new['word_count'] <= 6
+
     for item in SENT_POSTS_HISTORY:
-        norm_existing = item['normalized_text']
-        similarity = difflib.SequenceMatcher(None, norm_new, norm_existing).ratio()
-        if similarity >= SIMILARITY_THRESHOLD:
-            print(f"[АНТИДУБЛЬ] Найден похожий пост (схожесть {int(similarity * 100)}%). Пропускаем.")
+        sig_old = item['sig']
+
+        # Если совпадает конкретное медиа (картинка/видео/документ) и есть хотя бы одно общее слово/сущность
+        shared_media = bool(sig_new['media_hashes'] & sig_old['media_hashes'])
+        shared_tokens = bool(sig_new['tokens'] & sig_old['tokens']) or bool(sig_new['entities'] & sig_old['entities'])
+        if shared_media and (shared_tokens or sig_new['word_count'] == 0):
+            print("[АНТИДУБЛЬ] Совпало медиа и тема поста из недавней истории. Пропускаем.")
+            return True
+
+        if not sig_new['norm_str'] or not sig_old['norm_str']:
+            continue
+
+        similarity = _calc_similarity(sig_new, sig_old)
+        threshold = SHORT_TEXT_THRESHOLD if (is_short or sig_old['word_count'] <= 6) else SIMILARITY_THRESHOLD
+
+        if similarity >= threshold:
+            print(
+                f"[АНТИДУБЛЬ] Найден похожий пост (схожесть {int(similarity * 100)}%, "
+                f"порог {int(threshold * 100)}%). Пропускаем."
+            )
             return True
 
     return False
 
 
-def record_published_post(text_for_check: str):
+def record_published_post(text_for_check: str, media_list=None):
     _cleanup_old_history()
-    norm_new = normalize_text(text_for_check)
-    if norm_new and len(norm_new.split()) >= 6:
+    sig = build_post_signature(text_for_check, media_list=media_list)
+    if sig['word_count'] >= 2 or sig['media_hashes']:
         SENT_POSTS_HISTORY.append({
-            'normalized_text': norm_new,
+            'sig': sig,
             'timestamp': time.time()
         })
 
@@ -137,7 +301,7 @@ def record_published_post(text_for_check: str):
 def is_ad_or_pr(text: str) -> bool:
     if not text:
         return False
-    text_lower = text.lower()
+    text_lower = text.lower().replace('ё', 'е')
     for pattern in SPAM_PATTERNS:
         if re.search(pattern, text_lower):
             return True
@@ -388,10 +552,11 @@ async def _finalize_album(group_id: int):
             return
 
         cleaned_text, final_entities = clean_text_and_entities(raw_txt, ent)
-        if cleaned_text and is_duplicate_post(cleaned_text):
+        media_list = [m.media for m in msgs if m.media]
+
+        if is_duplicate_post(cleaned_text, media_list=media_list):
             return
 
-        media_list = [m.media for m in msgs if m.media]
         if not cleaned_text and not media_list:
             print("[ПРОПУСК] Альбом пуст после очистки.")
             return
@@ -399,8 +564,7 @@ async def _finalize_album(group_id: int):
         print(f"[АЛЬБОМ] Публикуем альбом из {data['chat']}...")
         ok = await publish_content(media_list, cleaned_text, final_entities, is_album=True)
         if ok:
-            if cleaned_text:
-                record_published_post(cleaned_text)
+            record_published_post(cleaned_text, media_list=media_list)
             print("[УСПЕХ] Альбом опубликован!")
     except Exception as e:
         print(f"[ОШИБКА] Сбой при обработке альбома {group_id}: {e}")
@@ -456,10 +620,11 @@ async def handle_new_post(event):
             return
 
         cleaned_text, final_entities = clean_text_and_entities(text, safe_entities)
-        if cleaned_text and is_duplicate_post(cleaned_text):
+        media_list = [message.media] if message.media else []
+
+        if is_duplicate_post(cleaned_text, media_list=media_list):
             return
 
-        media_list = [message.media] if message.media else []
         if not cleaned_text and not media_list:
             print("[ПРОПУСК] Сообщение пустое.")
             return
@@ -467,8 +632,7 @@ async def handle_new_post(event):
         print(f"[НОВЫЙ ПОСТ] Обрабатываем пост из {event.chat_id}...")
         ok = await publish_content(media_list, cleaned_text, final_entities, is_album=False)
         if ok:
-            if cleaned_text:
-                record_published_post(cleaned_text)
+            record_published_post(cleaned_text, media_list=media_list)
             print("[УСПЕХ] Пост опубликован в @joybyte!")
     except Exception as e:
         print(f"[ОШИБКА] Сбой при обработке сообщения: {e}")
