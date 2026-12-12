@@ -79,11 +79,11 @@ SPAM_PATTERNS = [
 
 SENT_POSTS_HISTORY = []
 DUPLICATE_TIME_WINDOW = 6 * 60 * 60  # 6 часов
-SIMILARITY_THRESHOLD = 0.72          # Базовый порог схожести
+SIMILARITY_THRESHOLD = 0.68          # Порог схожести постов
 SHORT_TEXT_THRESHOLD = 0.56          # Мягкий порог для коротких заголовков (2-6 слов)
 
 ACTIVE_SOURCES = list(SOURCE_CHANNELS)
-ALBUM_DELAY = 1.5
+ALBUM_DELAY = 2.5
 
 # Нормализация частых синонимов и словоформ в новостях
 SYNONYM_REPLACEMENTS = [
@@ -93,11 +93,27 @@ SYNONYM_REPLACEMENTS = [
     (r'\b(режисс[а-яё]*|режиссура[а-яё]*)\b', 'режиссура'),
     (r'\b(ремейк[а-яё]*|remake[a-яё]*|переиздан[а-яё]*|ремастер[а-яё]*|remaster[а-яё]*)\b', 'ремейк'),
     (r'\b(игр[а-яё]*|игрово[а-яё]*|гейм[а-яё]*|game[s]?)\b', 'игра'),
-    (r'\b(выход[а-яё]*|выйд[а-яё]*|релиз[а-яё]*|стартова[а-яё]*|запуст[а-яё]*)\b', 'релиз'),
+    (r'\b(выход[а-яё]*|вышл[аои]?|релиз[а-яё]*|стартова[а-яё]*|запуст[а-яё]*)\b', 'релиз'),
+    (r'\b(дополнен[а-яё]*|аддон[а-яё]*|dlc[s]?|sea of sorrow)\b', 'dlc'),
     (r'\b(разработ[а-яё]*|создател[а-яё]*|студи[а-яё]*)\b', 'студия'),
     (r'\b(персонаж[а-яё]*|геро[а-яё]*)\b', 'персонаж'),
     (r'\b(отдельн[а-яё]*|собственн[а-яё]*|сольн[а-яё]*)\b', 'отдельный'),
 ]
+
+# Ключевые темы/события для склейки постов с разным описанием по одной и той же новости
+EVENT_PATTERNS = {
+    'dlc_release': r'\b(?:dlc|дополнен\w*|аддон\w*)\b.{0,45}\b(?:выш\w*|релиз\w*|анонс\w*|выйд\w*)\b|\b(?:выш\w*|релиз\w*|анонс\w*|выйд\w*)\b.{0,45}\b(?:dlc|дополнен\w*|аддон\w*)\b',
+    'award_win': r'\b(?:побед\w*|победи\w*|выигр\w*|взял\w*|получи\w*|триумф\w*|наград\w*|номинац\w*)\b.{0,40}\b(?:номинац\w*|наград\w*|преми\w*|awards?|tga)\b',
+    'remake_announce': r'\b(?:ремейк\w*|remake\w*|ремастер\w*|remaster\w*)\b.{0,40}\b(?:анонс\w*|представ\w*|показа\w*|выйд\w*|релиз\w*)\b|\b(?:анонс\w*|представ\w*|показа\w*)\b.{0,40}\b(?:ремейк\w*|remake\w*|ремастер\w*|remaster\w*)\b',
+}
+
+SUBJECT_ALIASES = {
+    'silksong': [r'\b(?:hollow\s+knight\s*:?\s*)?silksong\b', r'\bсилксонг\b'],
+    'gta6': [r'\bgta\s*(?:6|vi)\b', r'\bgrand\s+theft\s+auto\s*(?:6|vi)\b'],
+    'legolas': [r'\bлеголас\b', r'\blegolas\b'],
+    'kotor': [r'\bknights\s+of\s+the\s+old\s+republic\b', r'\bkotor\b'],
+    'atomic_heart': [r'\batomic\s+heart\b', r'\bатомик\s+харт\b'],
+}
 
 STOP_WORDS = {
     'и', 'в', 'во', 'не', 'что', 'он', 'на', 'я', 'с', 'со', 'как', 'а', 'то',
@@ -116,7 +132,6 @@ def _stem_token(word: str) -> str:
     if re.fullmatch(r'[a-z0-9_]+', word):
         word = re.sub(r'(ing|ed|es|s)$', '', word)
         return word if len(word) >= 2 else word
-    # Русские окончания прилагательных/причастий/существительных/глаголов
     word = re.sub(
         r'(ами|ями|ого|его|ому|ему|ыми|ими|ая|яя|ое|ее|ые|ие|ую|юю|ой|ей|ом|ем|ам|ям|ах|ях|у|ю|о|е|и|ы|а|я)$',
         '',
@@ -143,14 +158,22 @@ def _py_to_utf16_index(s: str, py_index: int) -> int:
 
 
 def build_post_signature(text: str, media_list=None) -> dict:
-    """Формирует текстовый и медиа-отпечаток поста для поиска смысловых дублей."""
+    """Формирует текстовый, тематический и медиа-отпечаток поста для поиска смысловых дублей."""
     raw = text or ""
-    cleaned = raw.lower()
-    cleaned = re.sub(r'https?://\S+|www\.\S+', ' ', cleaned)
-    cleaned = re.sub(r'@\w+', ' ', cleaned)
-    cleaned = cleaned.replace('ё', 'е')
+    base = re.sub(r'https?://\S+|www\.\S+', ' ', raw.lower().replace('ё', 'е'))
+    base = re.sub(r'@\w+', ' ', base)
 
-    # Выделяем числа и важные латинские/числовые сущности (например, "gta 6", "star wars", "kotor")
+    subjects = set()
+    for subj_key, pats in SUBJECT_ALIASES.items():
+        if any(re.search(p, base) for p in pats):
+            subjects.add(subj_key)
+
+    events_found = set()
+    for ev_key, pat in EVENT_PATTERNS.items():
+        if re.search(pat, base):
+            events_found.add(ev_key)
+
+    cleaned = base
     entities = set(re.findall(r'\b[a-z]{2,}(?:\s+\d+|\d+)?\b', cleaned))
     numbers = set(re.findall(r'\b\d+\b', cleaned))
 
@@ -188,6 +211,8 @@ def build_post_signature(text: str, media_list=None) -> dict:
         'bigrams': bigrams,
         'entities': entities,
         'numbers': numbers,
+        'subjects': subjects,
+        'events': events_found,
         'word_count': len(stems),
         'media_hashes': media_hashes,
     }
@@ -212,7 +237,6 @@ def _calc_similarity(sig_a: dict, sig_b: dict) -> float:
         inter = len(tokens_a & tokens_b)
         union = len(tokens_a | tokens_b)
         jaccard = inter / union if union else 0.0
-        # Доля перекрытия меньшего набора слов — хорошо ловит короткий заголовок внутри длинного поста
         containment = inter / min(len(tokens_a), len(tokens_b))
     else:
         jaccard = 0.0
@@ -225,7 +249,6 @@ def _calc_similarity(sig_a: dict, sig_b: dict) -> float:
     else:
         bg_sim = jaccard
 
-    # Бонус за совпадение сущностей/цифр (например, "gta", "6", "леголас", "knights", "republic")
     ent_a = sig_a['entities'] | sig_a['numbers']
     ent_b = sig_b['entities'] | sig_b['numbers']
     ent_bonus = 0.0
@@ -265,11 +288,21 @@ def is_duplicate_post(text_for_check: str, media_list=None) -> bool:
     for item in SENT_POSTS_HISTORY:
         sig_old = item['sig']
 
-        # Если совпадает конкретное медиа (картинка/видео/документ) и есть хотя бы одно общее слово/сущность
+        # Совпадение медиа + общие токены/сущности
         shared_media = bool(sig_new['media_hashes'] & sig_old['media_hashes'])
         shared_tokens = bool(sig_new['tokens'] & sig_old['tokens']) or bool(sig_new['entities'] & sig_old['entities'])
         if shared_media and (shared_tokens or sig_new['word_count'] == 0):
             print("[АНТИДУБЛЬ] Совпало медиа и тема поста из недавней истории. Пропускаем.")
+            return True
+
+        # Совпадение главной сущности и того же события (например, silksong + dlc_release)
+        shared_subjects = sig_new['subjects'] & sig_old['subjects']
+        shared_events = sig_new['events'] & sig_old['events']
+        if shared_subjects and shared_events:
+            print(
+                f"[АНТИДУБЛЬ] Совпала главная тема ({', '.join(sorted(shared_subjects))}) "
+                f"и событие ({', '.join(sorted(shared_events))}). Пропускаем."
+            )
             return True
 
         if not sig_new['norm_str'] or not sig_old['norm_str']:
@@ -400,7 +433,6 @@ def clean_text_and_entities(text: str, entities):
 
     text, merged_tg_spans = _apply_removals(text, tg_spans)
 
-    # Собираем regex-удаления на текущем тексте и переносим их индексы в координаты original_text
     extra_spans_in_current = []
 
     for m in re.finditer('🥺', text):
@@ -419,7 +451,6 @@ def clean_text_and_entities(text: str, entities):
 
     text, merged_extra_spans = _apply_removals(text, extra_spans_in_current)
 
-    # Срезаем пустые/небуквенные хвостовые строки в конце
     lines = text.splitlines(keepends=True)
     while lines and re.fullmatch(r'[\s\W_]*\r?\n?', lines[-1], flags=re.UNICODE):
         removed_line = lines.pop()
@@ -428,19 +459,16 @@ def clean_text_and_entities(text: str, entities):
 
     text = ''.join(lines)
 
-    # Убираем тройные и более переносы строк в конце/середине
     collapsed_spans = []
     for m in re.finditer(r'\n{3,}', text):
         collapsed_spans.append((m.start() + 2, m.end()))
     text, merged_collapse_spans = _apply_removals(text, collapsed_spans)
 
-    # Убираем ведущие/замыкающие пробелы и переносы строк
     leading_len = len(text) - len(text.lstrip())
     trailing_start = len(text.rstrip())
     trailing_len = len(text) - trailing_start
     text = text.strip()
 
-    # Пересчёт сущностей с учётом всех удалений (в координатах итогового text)
     safe_entities = []
     if entities and text:
         for e in entities:
@@ -454,7 +482,6 @@ def clean_text_and_entities(text: str, entities):
             py_start = _utf16_to_py_index(original_text, e.offset)
             py_end = _utf16_to_py_index(original_text, e.offset + e.length)
 
-            # Пропускаем сущность, если она полностью внутри удалённой TG-ссылки
             if any(s <= py_start and py_end <= end for s, end in merged_tg_spans):
                 continue
 
@@ -527,7 +554,34 @@ async def publish_content(media_list, cleaned_text: str, final_entities, is_albu
             print(f"[FLOOD_WAIT] Ожидание {e.seconds} сек...")
             await asyncio.sleep(e.seconds + 1)
         except Exception as e:
-            print(f"[ОШИБКА] Не удалось опубликовать: {e}")
+            print(f"[ОШИБКА] Основная отправка не удалась ({e}), пробуем запасной вариант...")
+            try:
+                if is_album and media_list:
+                    # Если альбом с видео/разметкой не прошёл целиком — пробуем без форматирования
+                    await client.send_file(
+                        TARGET_CHANNEL,
+                        file=media_list,
+                        caption=cleaned_text if cleaned_text else None,
+                        formatting_entities=None
+                    )
+                    return True
+                if not is_album and media_list:
+                    await client.send_file(
+                        TARGET_CHANNEL,
+                        file=media_list[0],
+                        caption=cleaned_text if cleaned_text else None,
+                        formatting_entities=None
+                    )
+                    return True
+                if cleaned_text:
+                    await client.send_message(
+                        TARGET_CHANNEL,
+                        cleaned_text,
+                        formatting_entities=None
+                    )
+                    return True
+            except Exception as fallback_err:
+                print(f"[ОШИБКА] Запасная отправка тоже не удалась: {fallback_err}")
             return False
 
 
@@ -561,7 +615,7 @@ async def _finalize_album(group_id: int):
             print("[ПРОПУСК] Альбом пуст после очистки.")
             return
 
-        print(f"[АЛЬБОМ] Публикуем альбом из {data['chat']}...")
+        print(f"[АЛЬБОМ] Публикуем альбом ({len(media_list)} медиа) из {data['chat']}...")
         ok = await publish_content(media_list, cleaned_text, final_entities, is_album=True)
         if ok:
             record_published_post(cleaned_text, media_list=media_list)
