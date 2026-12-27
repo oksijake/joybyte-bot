@@ -1,6 +1,7 @@
 import asyncio
 import difflib
 import hashlib
+import json
 import os
 import re
 import time
@@ -12,8 +13,8 @@ from telethon.tl import types
 from telethon.utils import get_peer_id
 
 # --- НАСТРОЙКИ ---
-API_ID = 38360905
-API_HASH = '99073f3ecb25cbf13adf9391ae4190c3'
+API_ID = int(os.getenv('API_ID', '38360905'))
+API_HASH = os.getenv('API_HASH', '99073f3ecb25cbf13adf9391ae4190c3')
 
 # Берем строку сессии из переменных окружения Render
 SESSION_STRING = os.getenv('SESSION_STRING')
@@ -31,6 +32,9 @@ AUTO_FIND_BY_TITLE = [
 ]
 
 TARGET_CHANNEL = '@joybyte'
+
+# Файл для сохранения истории постов между перезапусками (если доступен диск)
+HISTORY_FILE = os.getenv('HISTORY_FILE', 'sent_posts_history.json')
 
 SPAM_PATTERNS = [
     r'casino', r'казино', r'рулетк', r'1win', r'1xbet', r'melbet',
@@ -78,9 +82,10 @@ SPAM_PATTERNS = [
 ]
 
 SENT_POSTS_HISTORY = []
-DUPLICATE_TIME_WINDOW = 6 * 60 * 60  # 6 часов
-SIMILARITY_THRESHOLD = 0.68          # Порог схожести постов
-SHORT_TEXT_THRESHOLD = 0.56          # Мягкий порог для коротких заголовков (2-6 слов)
+DUPLICATE_TIME_WINDOW = 24 * 60 * 60  # 24 часа
+SIMILARITY_THRESHOLD = 0.60           # Чуть строже к рерайтам
+SHORT_TEXT_THRESHOLD = 0.50           # Мягкий порог для коротких заголовков (2-6 слов)
+MAX_HISTORY_ITEMS = 1500
 
 ACTIVE_SOURCES = list(SOURCE_CHANNELS)
 ALBUM_DELAY = 2.5
@@ -94,15 +99,16 @@ SYNONYM_REPLACEMENTS = [
     (r'\b(ремейк[а-яё]*|remake[a-яё]*|переиздан[а-яё]*|ремастер[а-яё]*|remaster[а-яё]*)\b', 'ремейк'),
     (r'\b(игр[а-яё]*|игрово[а-яё]*|гейм[а-яё]*|game[s]?)\b', 'игра'),
     (r'\b(выход[а-яё]*|вышл[аои]?|релиз[а-яё]*|стартова[а-яё]*|запуст[а-яё]*)\b', 'релиз'),
-    (r'\b(дополнен[а-яё]*|аддон[а-яё]*|dlc[s]?|sea of sorrow)\b', 'dlc'),
+    (r'\b(дополнен[а-яё]*|аддон[а-яё]*|мод[а-яё]*|mod[s]?|dlc[s]?|sea of sorrow)\b', 'dlc'),
     (r'\b(разработ[а-яё]*|создател[а-яё]*|студи[а-яё]*)\b', 'студия'),
     (r'\b(персонаж[а-яё]*|геро[а-яё]*)\b', 'персонаж'),
     (r'\b(отдельн[а-яё]*|собственн[а-яё]*|сольн[а-яё]*)\b', 'отдельный'),
+    (r'\b(самогон[а-яё]*|алкашк[а-яё]*|пойл[аоуы]*|насто[а-яё]*|браг[аиуе]*|варк[аиуе]*|брожен[а-яё]*)\b', 'самогон'),
 ]
 
 # Ключевые темы/события для склейки постов с разным описанием по одной и той же новости
 EVENT_PATTERNS = {
-    'dlc_release': r'\b(?:dlc|дополнен\w*|аддон\w*)\b.{0,45}\b(?:выш\w*|релиз\w*|анонс\w*|выйд\w*)\b|\b(?:выш\w*|релиз\w*|анонс\w*|выйд\w*)\b.{0,45}\b(?:dlc|дополнен\w*|аддон\w*)\b',
+    'dlc_release': r'\b(?:dlc|дополнен\w*|аддон\w*|мод\w*|mod\w*)\b.{0,55}\b(?:выш\w*|релиз\w*|анонс\w*|выйд\w*|добав\w*|получ\w*)\b|\b(?:выш\w*|релиз\w*|анонс\w*|выйд\w*|добав\w*)\b.{0,55}\b(?:dlc|дополнен\w*|аддон\w*|мод\w*|mod\w*)\b',
     'award_win': r'\b(?:побед\w*|победи\w*|выигр\w*|взял\w*|получи\w*|триумф\w*|наград\w*|номинац\w*)\b.{0,40}\b(?:номинац\w*|наград\w*|преми\w*|awards?|tga)\b',
     'remake_announce': r'\b(?:ремейк\w*|remake\w*|ремастер\w*|remaster\w*)\b.{0,40}\b(?:анонс\w*|представ\w*|показа\w*|выйд\w*|релиз\w*)\b|\b(?:анонс\w*|представ\w*|показа\w*)\b.{0,40}\b(?:ремейк\w*|remake\w*|ремастер\w*|remaster\w*)\b',
 }
@@ -113,6 +119,11 @@ SUBJECT_ALIASES = {
     'legolas': [r'\bлеголас\b', r'\blegolas\b'],
     'kotor': [r'\bknights\s+of\s+the\s+old\s+republic\b', r'\bkotor\b'],
     'atomic_heart': [r'\batomic\s+heart\b', r'\bатомик\s+харт\b'],
+    'minecraft_create_alconautics': [
+        r'\b(?:minecraft|майнкрафт|майкрафт)\b',
+        r'\bcreate\b',
+        r'\balconautics\b',
+    ],
 }
 
 STOP_WORDS = {
@@ -157,6 +168,58 @@ def _py_to_utf16_index(s: str, py_index: int) -> int:
     return _utf16_len(s[:py_index])
 
 
+def _char_ngrams(text: str, n: int = 3) -> set:
+    compact = re.sub(r'\s+', '', text)
+    if len(compact) < n:
+        return {compact} if compact else set()
+    return {compact[i:i + n] for i in range(len(compact) - n + 1)}
+
+
+def _extract_media_fingerprints(media_list) -> tuple[set, set]:
+    """Возвращает (точные_id_медиа, мягкие_атрибуты_медиа)."""
+    exact_ids = set()
+    soft_attrs = set()
+    if not media_list:
+        return exact_ids, soft_attrs
+
+    for m in media_list:
+        if not m:
+            continue
+        try:
+            if isinstance(m, types.MessageMediaPhoto) and m.photo:
+                exact_ids.add(f"photo:{m.photo.id}")
+                sizes = getattr(m.photo, 'sizes', None) or []
+                for s in sizes:
+                    w = getattr(s, 'w', None)
+                    h = getattr(s, 'h', None)
+                    if w and h:
+                        soft_attrs.add(f"photo_wh:{w}x{h}")
+            elif isinstance(m, types.MessageMediaDocument) and m.document:
+                doc = m.document
+                exact_ids.add(f"doc:{doc.id}")
+                mime = getattr(doc, 'mime_type', '') or ''
+                size = getattr(doc, 'size', 0) or 0
+                dur = None
+                w = None
+                h = None
+                for attr in getattr(doc, 'attributes', None) or []:
+                    if isinstance(attr, types.DocumentAttributeVideo):
+                        dur = round(float(getattr(attr, 'duration', 0) or 0))
+                        w = getattr(attr, 'w', None)
+                        h = getattr(attr, 'h', None)
+                if mime or dur or (w and h):
+                    soft_attrs.add(f"vid:{mime}:{w}x{h}:d{dur}")
+                if size:
+                    soft_attrs.add(f"size_bucket:{size // 500_000}")
+            else:
+                digest = hashlib.md5(repr(m).encode('utf-8', errors='ignore')).hexdigest()[:12]
+                exact_ids.add(f"other:{digest}")
+        except Exception:
+            pass
+
+    return exact_ids, soft_attrs
+
+
 def build_post_signature(text: str, media_list=None) -> dict:
     """Формирует текстовый, тематический и медиа-отпечаток поста для поиска смысловых дублей."""
     raw = text or ""
@@ -174,7 +237,9 @@ def build_post_signature(text: str, media_list=None) -> dict:
             events_found.add(ev_key)
 
     cleaned = base
-    entities = set(re.findall(r'\b[a-z]{2,}(?:\s+\d+|\d+)?\b', cleaned))
+    # Латинские названия/моды/версии и числа
+    entities = set(re.findall(r'\b[a-z]{2,}(?:\s*\d+(?:\.\d+)?)?\b', cleaned))
+    versions = set(re.findall(r'\b\d+\.\d+(?:\.\d+)?\b', cleaned))
     numbers = set(re.findall(r'\b\d+\b', cleaned))
 
     for pat, repl in SYNONYM_REPLACEMENTS:
@@ -188,33 +253,29 @@ def build_post_signature(text: str, media_list=None) -> dict:
     norm_str = " ".join(stems)
     token_set = set(stems)
     bigrams = {f"{stems[i]}_{stems[i+1]}" for i in range(len(stems) - 1)}
+    char_3grams = _char_ngrams(norm_str, 3)
 
-    media_hashes = set()
-    if media_list:
-        for m in media_list:
-            if not m:
-                continue
-            try:
-                if isinstance(m, types.MessageMediaPhoto) and m.photo:
-                    media_hashes.add(f"photo:{m.photo.id}")
-                elif isinstance(m, types.MessageMediaDocument) and m.document:
-                    media_hashes.add(f"doc:{m.document.id}")
-                else:
-                    digest = hashlib.md5(repr(m).encode('utf-8', errors='ignore')).hexdigest()[:12]
-                    media_hashes.add(f"other:{digest}")
-            except Exception:
-                pass
+    # Уникальные/редкие якоря (слова >= 6 символов или латиница)
+    anchors = {t for t in token_set if len(t) >= 6 or re.fullmatch(r'[a-z0-9_]+', t)}
+    anchors |= {e.strip() for e in entities if len(e.strip()) >= 4}
+    anchors |= versions
+
+    media_hashes, media_soft = _extract_media_fingerprints(media_list)
 
     return {
         'norm_str': norm_str,
         'tokens': token_set,
         'bigrams': bigrams,
+        'char_3grams': char_3grams,
+        'anchors': anchors,
         'entities': entities,
+        'versions': versions,
         'numbers': numbers,
         'subjects': subjects,
         'events': events_found,
         'word_count': len(stems),
         'media_hashes': media_hashes,
+        'media_soft': media_soft,
     }
 
 
@@ -249,31 +310,116 @@ def _calc_similarity(sig_a: dict, sig_b: dict) -> float:
     else:
         bg_sim = jaccard
 
-    ent_a = sig_a['entities'] | sig_a['numbers']
-    ent_b = sig_b['entities'] | sig_b['numbers']
+    cg_a = sig_a['char_3grams']
+    cg_b = sig_b['char_3grams']
+    if cg_a and cg_b:
+        cg_sim = len(cg_a & cg_b) / len(cg_a | cg_b)
+    else:
+        cg_sim = jaccard
+
+    ent_a = sig_a['entities'] | sig_a['numbers'] | sig_a['versions']
+    ent_b = sig_b['entities'] | sig_b['numbers'] | sig_b['versions']
     ent_bonus = 0.0
     if ent_a and ent_b:
         ent_overlap = len(ent_a & ent_b) / min(len(ent_a), len(ent_b))
-        if ent_overlap >= 0.6 and containment >= 0.45:
-            ent_bonus = 0.12
+        if ent_overlap >= 0.5 and containment >= 0.35:
+            ent_bonus = 0.14
 
     score = (
-        seq_ratio * 0.35
-        + jaccard * 0.30
+        seq_ratio * 0.25
+        + jaccard * 0.25
         + containment * 0.20
-        + bg_sim * 0.15
+        + bg_sim * 0.12
+        + cg_sim * 0.18
         + ent_bonus
     )
     return min(1.0, max(seq_ratio, score))
 
 
+def _serialize_sig(sig: dict) -> dict:
+    return {
+        'norm_str': sig['norm_str'],
+        'tokens': sorted(sig['tokens']),
+        'bigrams': sorted(sig['bigrams']),
+        'char_3grams': sorted(sig['char_3grams']),
+        'anchors': sorted(sig['anchors']),
+        'entities': sorted(sig['entities']),
+        'versions': sorted(sig['versions']),
+        'numbers': sorted(sig['numbers']),
+        'subjects': sorted(sig['subjects']),
+        'events': sorted(sig['events']),
+        'word_count': sig['word_count'],
+        'media_hashes': sorted(sig['media_hashes']),
+        'media_soft': sorted(sig['media_soft']),
+    }
+
+
+def _deserialize_sig(data: dict) -> dict:
+    return {
+        'norm_str': data.get('norm_str', ''),
+        'tokens': set(data.get('tokens', [])),
+        'bigrams': set(data.get('bigrams', [])),
+        'char_3grams': set(data.get('char_3grams', [])),
+        'anchors': set(data.get('anchors', [])),
+        'entities': set(data.get('entities', [])),
+        'versions': set(data.get('versions', [])),
+        'numbers': set(data.get('numbers', [])),
+        'subjects': set(data.get('subjects', [])),
+        'events': set(data.get('events', [])),
+        'word_count': data.get('word_count', 0),
+        'media_hashes': set(data.get('media_hashes', [])),
+        'media_soft': set(data.get('media_soft', [])),
+    }
+
+
+def _save_history_to_disk():
+    try:
+        payload = [
+            {
+                'timestamp': item['timestamp'],
+                'sig': _serialize_sig(item['sig'])
+            }
+            for item in SENT_POSTS_HISTORY[-MAX_HISTORY_ITEMS:]
+        ]
+        tmp_path = f"{HISTORY_FILE}.tmp"
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp_path, HISTORY_FILE)
+    except Exception as e:
+        print(f"[АНТИДУБЛЬ] Не удалось сохранить историю на диск: {e}")
+
+
+def _load_history_from_disk():
+    global SENT_POSTS_HISTORY
+    if not os.path.exists(HISTORY_FILE):
+        return
+    try:
+        with open(HISTORY_FILE, 'r', encoding='utf-8') as f:
+            raw = json.load(f)
+        current_time = time.time()
+        loaded = []
+        for item in raw:
+            ts = item.get('timestamp', 0)
+            if current_time - ts < DUPLICATE_TIME_WINDOW and item.get('sig'):
+                loaded.append({'timestamp': ts, 'sig': _deserialize_sig(item['sig'])})
+        SENT_POSTS_HISTORY = loaded[-MAX_HISTORY_ITEMS:]
+        print(f"[АНТИДУБЛЬ] Загружено {len(SENT_POSTS_HISTORY)} постов из {HISTORY_FILE}")
+    except Exception as e:
+        print(f"[АНТИДУБЛЬ] Не удалось загрузить историю с диска: {e}")
+
+
 def _cleanup_old_history():
     global SENT_POSTS_HISTORY
     current_time = time.time()
+    before = len(SENT_POSTS_HISTORY)
     SENT_POSTS_HISTORY = [
         item for item in SENT_POSTS_HISTORY
         if current_time - item['timestamp'] < DUPLICATE_TIME_WINDOW
     ]
+    if len(SENT_POSTS_HISTORY) > MAX_HISTORY_ITEMS:
+        SENT_POSTS_HISTORY = SENT_POSTS_HISTORY[-MAX_HISTORY_ITEMS:]
+    if len(SENT_POSTS_HISTORY) != before:
+        _save_history_to_disk()
 
 
 def is_duplicate_post(text_for_check: str, media_list=None) -> bool:
@@ -288,14 +434,14 @@ def is_duplicate_post(text_for_check: str, media_list=None) -> bool:
     for item in SENT_POSTS_HISTORY:
         sig_old = item['sig']
 
-        # Совпадение медиа + общие токены/сущности
+        # 1. Точное совпадение медиа + общие токены/сущности
         shared_media = bool(sig_new['media_hashes'] & sig_old['media_hashes'])
         shared_tokens = bool(sig_new['tokens'] & sig_old['tokens']) or bool(sig_new['entities'] & sig_old['entities'])
         if shared_media and (shared_tokens or sig_new['word_count'] == 0):
             print("[АНТИДУБЛЬ] Совпало медиа и тема поста из недавней истории. Пропускаем.")
             return True
 
-        # Совпадение главной сущности и того же события (например, silksong + dlc_release)
+        # 2. Совпадение главной сущности и того же события
         shared_subjects = sig_new['subjects'] & sig_old['subjects']
         shared_events = sig_new['events'] & sig_old['events']
         if shared_subjects and shared_events:
@@ -303,6 +449,25 @@ def is_duplicate_post(text_for_check: str, media_list=None) -> bool:
                 f"[АНТИДУБЛЬ] Совпала главная тема ({', '.join(sorted(shared_subjects))}) "
                 f"и событие ({', '.join(sorted(shared_events))}). Пропускаем."
             )
+            return True
+
+        # 3. Пересечение редких якорей (например, alconautics + create / версия 2.0) + общие смысловые токены
+        shared_anchors = sig_new['anchors'] & sig_old['anchors']
+        token_overlap = (
+            len(sig_new['tokens'] & sig_old['tokens']) / max(1, min(len(sig_new['tokens']), len(sig_old['tokens'])))
+            if sig_new['tokens'] and sig_old['tokens'] else 0.0
+        )
+        if len(shared_anchors) >= 2 and token_overlap >= 0.30:
+            print(
+                f"[АНТИДУБЛЬ] Совпали якоря ({', '.join(sorted(shared_anchors))}) "
+                f"и пересечение слов {int(token_overlap * 100)}%. Пропускаем."
+            )
+            return True
+
+        # 4. Похожее видео/медиа + заметное пересечение слов (кейс двух разных нарезок одного мода)
+        shared_soft_media = bool(sig_new['media_soft'] & sig_old['media_soft'])
+        if shared_soft_media and (token_overlap >= 0.45 or len(shared_anchors) >= 1):
+            print("[АНТИДУБЛЬ] Похожее медиа и пересечение темы. Пропускаем.")
             return True
 
         if not sig_new['norm_str'] or not sig_old['norm_str']:
@@ -329,6 +494,7 @@ def record_published_post(text_for_check: str, media_list=None):
             'sig': sig,
             'timestamp': time.time()
         })
+        _save_history_to_disk()
 
 
 def is_ad_or_pr(text: str) -> bool:
@@ -451,13 +617,21 @@ def clean_text_and_entities(text: str, entities):
 
     text, merged_extra_spans = _apply_removals(text, extra_spans_in_current)
 
-    lines = text.splitlines(keepends=True)
-    while lines and re.fullmatch(r'[\s\W_]*\r?\n?', lines[-1], flags=re.UNICODE):
-        removed_line = lines.pop()
-        line_start = sum(len(x) for x in lines)
-        merged_extra_spans.append([line_start, line_start + len(removed_line)])
-
-    text = ''.join(lines)
+    # Корректное удаление пустых/мусорных строк с конца по реальным индексам
+    tail_spans = []
+    pos = 0
+    lines_meta = []
+    for line in text.splitlines(keepends=True):
+        lines_meta.append((pos, pos + len(line), line))
+        pos += len(line)
+    for start, end, line in reversed(lines_meta):
+        if re.fullmatch(r'[\s\W_]*\r?\n?', line, flags=re.UNICODE):
+            tail_spans.append((start, end))
+        else:
+            break
+    if tail_spans:
+        text, merged_tail_spans = _apply_removals(text, list(reversed(tail_spans)))
+        merged_extra_spans.extend(merged_tail_spans)
 
     collapsed_spans = []
     for m in re.finditer(r'\n{3,}', text):
@@ -466,7 +640,6 @@ def clean_text_and_entities(text: str, entities):
 
     leading_len = len(text) - len(text.lstrip())
     trailing_start = len(text.rstrip())
-    trailing_len = len(text) - trailing_start
     text = text.strip()
 
     safe_entities = []
@@ -557,7 +730,6 @@ async def publish_content(media_list, cleaned_text: str, final_entities, is_albu
             print(f"[ОШИБКА] Основная отправка не удалась ({e}), пробуем запасной вариант...")
             try:
                 if is_album and media_list:
-                    # Если альбом с видео/разметкой не прошёл целиком — пробуем без форматирования
                     await client.send_file(
                         TARGET_CHANNEL,
                         file=media_list,
@@ -759,6 +931,8 @@ async def main():
     if not SESSION_STRING:
         print("[ОШИБКА] Переменная окружения SESSION_STRING не задана!")
         return
+
+    _load_history_from_disk()
 
     await client.connect()
 
