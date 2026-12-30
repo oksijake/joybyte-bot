@@ -1,4 +1,7 @@
+# JoyByte 2.1 — проверка фактов, повторная редактура, защита от повторов
 import asyncio
+from collections import Counter
+from decimal import Decimal, localcontext
 import difflib
 import hashlib
 import json
@@ -8,7 +11,7 @@ import time
 import math
 from collections import deque
 from urllib.parse import urlsplit
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
@@ -311,6 +314,21 @@ def _extract_media_fingerprints(media_list) -> tuple[set, set]:
     return exact_ids, soft_attrs
 
 
+def _store_story(base):
+    # Узкий сигнал для коротких подписей к скриншотам цен.
+    # Не объединяем любые две новости про один и тот же магазин.
+    brand = re.search(r'\b(?:[мm][ .-]?(?:видео|video)|днс|dns|эльдорадо|озон|ozon|ситилинк)\b', base)
+    if not brand or re.search(r'\b(?:опроверг\w*|исправ\w*|вернул\w*|восстанов\w*|прокомментир\w*|объясни\w*|сбой\w*|ошибк\w*|скидк\w*|распродаж\w*)', base):
+        return ''
+    name = re.sub(r'[ .-]', '', brand[0])
+    name = {'mvideo':'мвидео','mвидео':'мвидео','мvideo':'мвидео','днс':'dns','озон':'ozon'}.get(name,name)
+    if re.search(r'\b(?:обнов\w*|измен\w*|поменя\w*)\s+карточк\w*\s+товар\w*',base) and len(base.split()) <= 9 and not re.search(r'\d',base):
+        return name + ':cards'
+    if re.search(r'\b(?:новые цены|обнов\w* цены|измен\w* цены|подня\w* цены|подорож\w*|ценники)',base):
+        return name + ':prices'
+    return ''
+
+
 def build_post_signature(text: str, media_list=None) -> dict:
     """Формирует текстовый, тематический и медиа-отпечаток поста для поиска смысловых дублей."""
     raw = text or ""
@@ -354,6 +372,7 @@ def build_post_signature(text: str, media_list=None) -> dict:
     media_hashes, media_soft = _extract_media_fingerprints(media_list)
 
     return {
+        'store_story': _store_story(base),
         'norm_str': norm_str,
         'tokens': token_set,
         'bigrams': bigrams,
@@ -429,6 +448,7 @@ def _calc_similarity(sig_a: dict, sig_b: dict) -> float:
 
 def _serialize_sig(sig: dict) -> dict:
     return {
+        'store_story': sig.get('store_story', ''),
         'norm_str': sig['norm_str'],
         'tokens': sorted(sig['tokens']),
         'bigrams': sorted(sig['bigrams']),
@@ -447,6 +467,7 @@ def _serialize_sig(sig: dict) -> dict:
 
 def _deserialize_sig(data: dict) -> dict:
     return {
+        'store_story': data.get('store_story', ''),
         'norm_str': data.get('norm_str', ''),
         'tokens': set(data.get('tokens', [])),
         'bigrams': set(data.get('bigrams', [])),
@@ -524,6 +545,13 @@ def is_duplicate_post(text_for_check: str, media_list=None) -> bool:
 
     for item in SENT_POSTS_HISTORY:
         sig_old = item['sig']
+
+        story = sig_old.get('store_story', '')
+        if (story.endswith(':prices') and sig_new['store_story'] == story[:-6] + 'cards'
+                and sig_new['media_hashes'] and sig_old['media_hashes']
+                and time.time() - item['timestamp'] <= 1800):
+            print('[АНТИДУБЛЬ] Короткая подпись к карточкам после новости о ценах того же магазина.')
+            return True
 
         # 1. Точное совпадение медиа + общие токены/сущности
         shared_media = bool(sig_new['media_hashes'] & sig_old['media_hashes'])
@@ -880,11 +908,48 @@ def _ai_external_links(text, entities):
     return result
 
 
+_SCALE = r'(?:тыс(?:яч(?:а|и|у|ей|ам|ами|ах)?)?|млн|миллион(?:а|ов|у|ом|е|ам|ами|ах)?|млрд|миллиард(?:а|ов|у|ом|е|ам|ами|ах)?)'
+_VALUE = r'\d+(?:[ \u00a0\u202f]\d{3}(?!\d))*(?:[.,]\d+)?'
+_QUANTITY = re.compile(
+    rf'(?P<first>{_VALUE})(?:\s*[-–—]\s*(?P<end>{_VALUE}))?(?:[ \t]*(?P<scale>{_SCALE})\b\.?)?'
+    r'|(?<!\w)(?:по\s+)?(?P<one>миллион(?:у|ом|е)?|миллиард(?:у|ом|е)?|тысяча|тысячу|тысяче)\b',re.I)
+_UNITS = {
+    'rub':r'₽|руб(?:л(?:ь|я|ю|ей|ях|и|ям|ями|ем))?\b', 'usd':r'\$|usd\b|доллар\w*',
+    'eur':r'€|евро\b|eur\b','uah':r'₴|грн\b|гривн\w*', '%':r'%|процент\w*',
+    'gb':r'(?:гб|gb|гигабайт\w*)\b','mb':r'(?:мб|mb|мегабайт\w*)\b',
+    'tb':r'(?:тб|tb|терабайт\w*)\b','fps':r'(?:fps|фпс)\b','hz':r'(?:гц|hz)\b'
+}
+_UNIT_RE = [(key,re.compile(pattern,re.I)) for key,pattern in _UNITS.items()]
+
+
 def _ai_numbers(text):
-    return {
-        re.sub(r'[ \u00a0\u202f]', '', number)
-        for number in _AI_NUMBER_RE.findall(text)
-    }
+    facts = Counter()
+    text = text.casefold().replace('ё','е')
+    for m in _QUANTITY.finditer(text):
+        scale = m['scale'] or m['one'] or ''
+        factor = (1000 if scale.startswith('тыс') else
+                  10**9 if scale.startswith(('млрд','миллиард')) else 10**6 if scale else 1)
+        suffix = text[m.end():m.end()+48].lstrip()
+        prefix = text[max(0, m.start()-3):m.start()].rstrip()[-1:]
+        unit = next((key for key,rx in _UNIT_RE if rx.match(suffix)), '')
+        if prefix in ('$', '€','₽','₴'):
+            unit = {'$':'usd','€':'eur','₽':'rub','₴':'uah'}[prefix] + unit
+        # Время, даты и составные версии нельзя сравнивать как простые дроби.
+        values = []
+        for raw in (m['first'] or '1',m['end']):
+            if raw:
+                raw = ''.join(raw.split()).replace(',','.')
+                with localcontext() as ctx:
+                    ctx.prec = len(raw)+12
+                    values.append(raw if not scale and not unit and '.' in raw else Decimal(raw)*factor)
+        facts[(tuple(values),unit)] += 1
+    for stamp in re.findall(r'\b\d+(?::\d+|/\d+)+\b|\b\d+\.\d+\.\d+\b', text):
+        facts[('stamp', stamp)] += 1
+    return facts
+
+
+def _copy_key(text):
+    return ' '.join(re.findall(r'\w+',text.casefold().replace('ё','е')))
 
 
 def _ai_link_specs(source_text, links):
@@ -983,8 +1048,10 @@ def _ai_validate(content, source_text, links, max_length, body_limit=None, sourc
         return None, reason
     if _utf16_len(text) > body_limit:
         return None, 'рерайт длиннее допустимого'
+    if not _copy_key(text) or _copy_key(source_text) == _copy_key(text):
+        return None, 'текст скопирован или пуст'
     if _ai_numbers(source_text) != _ai_numbers(text):
-        return None, 'ИИ изменил, пропустил или добавил числа'
+        return None, 'не совпали числа, диапазоны или единицы'
 
     # Необязательная реакция — максимум одна короткая фраза. Если не помещается
     # или содержит новые цифры, выбрасываем её, а не режем основную новость.
@@ -1036,7 +1103,7 @@ def _ai_bullet_groups(text):
 
 
 def _ai_restore_list_layout(result, source_text, source_entities):
-    """Если AI изменил структуру списка, публикуем оригинал.
+    """Если AI изменил структуру списка, отклоняем вариант.
     Цитату вокруг списка создаём заново по границам нового текста.
     """
     source_groups = _ai_bullet_groups(source_text)
@@ -1065,16 +1132,36 @@ def _ai_restore_list_layout(result, source_text, source_entities):
 def _ai_set_pause(seconds, reason):
     global AI_PAUSE_UNTIL
     AI_PAUSE_UNTIL = max(AI_PAUSE_UNTIL, time.monotonic() + seconds)
-    print(f'[AI] {reason}. Пауза {int(seconds)} сек.; обычная публикация.', flush=True)
+    print(f'[AI] {reason}. Пауза {int(seconds)} сек.', flush=True)
+
+
+class _RetryEdit(Exception):
+    pass
 
 
 async def _ai_rewrite(cleaned_text, final_entities, media_list, original_text=None, original_entities=None):
-    """Возвращает рерайт или None. Любая проблема с AI не блокирует старый режим."""
+    feedback = ''
+    for attempt in range(1, 4):
+        try:
+            return await _ai_attempt(cleaned_text, final_entities, media_list,
+                                     original_text, original_entities, feedback)
+        except _RetryEdit as exc:
+            feedback = str(exc)
+            print(f'[AI] Попытка {attempt}/3: {feedback}', flush=True)
+            if attempt < 3:
+                await asyncio.sleep(attempt)
+    return None
+
+
+async def _ai_attempt(cleaned_text, final_entities, media_list, original_text, original_entities, feedback):
+    """Одна попытка. Повторяем только исправимые ошибки."""
     if AI_MODE == 'off' or not GROQ_API_KEY or not cleaned_text:
+        print('[AI] редактор отключён, нет ключа или текста', flush=True)
         return None
     # Не раскрываем скрытые спойлеры и не ломаем код/предформатированный контент.
     if any(type(e).__name__ in ('MessageEntitySpoiler', 'MessageEntityCode', 'MessageEntityPre')
            for e in final_entities or []):
+        print('[AI] спойлер или код', flush=True)
         return None
     links = _ai_external_links(cleaned_text, final_entities)
     # Редактор возвращает внешние ссылки, в том числе из строки «Источник»,
@@ -1084,12 +1171,14 @@ async def _ai_rewrite(cleaned_text, final_entities, media_list, original_text=No
             if url not in links:
                 links.append(url)
     source_text = _AI_URL_RE.sub('', cleaned_text).strip()
-    if len(re.findall(r'\w+', source_text)) < 3 or _utf16_len(source_text) > 4096:
+    if len(re.findall(r'\w+', source_text)) < 2 or _utf16_len(source_text) > 4096:
+        print('[AI] неподходящая длина текста', flush=True)
         return None
     max_length = 1024 if media_list else 4096
     link_specs = _ai_link_specs(source_text, links)
     body_limit = _ai_body_budget(source_text, link_specs, max_length)
-    if body_limit < 24:
+    if body_limit < 12:
+        print('[AI] слишком короткая подпись', flush=True)
         # Совсем короткий оригинал лучше не раздувать.
         return None
     source_bold = [
@@ -1100,6 +1189,7 @@ async def _ai_rewrite(cleaned_text, final_entities, media_list, original_text=No
 
     now = time.monotonic()
     if now < AI_PAUSE_UNTIL:
+        print('[AI] действует пауза запросов', flush=True)
         return None
     while AI_REQUEST_TIMES and now - AI_REQUEST_TIMES[0] >= 86400:
         AI_REQUEST_TIMES.popleft()
@@ -1111,10 +1201,13 @@ async def _ai_rewrite(cleaned_text, final_entities, media_list, original_text=No
     payload = {
         'model': GROQ_MODEL,
         'messages': [
-            {'role': 'system', 'content': AI_SYSTEM_PROMPT},
+            {'role': 'system', 'content': AI_SYSTEM_PROMPT + (
+                '\nПредыдущий вариант отклонён: ' + feedback +
+                '. Напиши заново, сохрани все числа с их единицами и исходным написанием. '
+                'Уложись в max_characters. Не копируй исходные фразы целиком.' if feedback else '')},
             {'role': 'user', 'content': json.dumps({
                 'max_characters': body_limit,
-                'target_characters': min(body_limit, max(36, int(body_limit * 0.85))),
+                'target_characters': min(body_limit, max(12, int(body_limit * 0.85))),
                 'source_material': source_text,
             }, ensure_ascii=False)},
         ],
@@ -1142,6 +1235,8 @@ async def _ai_rewrite(cleaned_text, final_entities, media_list, original_text=No
                         retry = 900
                     _ai_set_pause(max(60, retry), 'лимит Groq (HTTP 429)')
                     return None
+                if response.status in (408, 500, 502, 503, 504):
+                    raise _RetryEdit(f'Groq HTTP {response.status}')
                 if response.status != 200:
                     pause = 3600 if response.status in (401, 403, 404) else 300
                     _ai_set_pause(pause, f'Groq HTTP {response.status}')
@@ -1149,16 +1244,18 @@ async def _ai_rewrite(cleaned_text, final_entities, media_list, original_text=No
                 data = await response.json()
         choice = data['choices'][0]
         if choice.get('finish_reason') != 'stop':
-            print('[AI] Ответ не завершён; используется оригинал.', flush=True)
-            return None
+            raise _RetryEdit('ответ не завершён')
         content = choice['message']['content']
         result, reason = _ai_validate(content, source_text, links, max_length, body_limit, source_bold)
         if result is not None:
             result, reason = _ai_restore_list_layout(result, cleaned_text, final_entities)
         if result is None:
-            print(f'[AI] Рерайт отклонён: {reason}. Используется оригинал.', flush=True)
-            return None
+            raise _RetryEdit(reason)
         return result
+    except _RetryEdit:
+        raise
+    except (asyncio.TimeoutError, OSError, ClientError, KeyError, IndexError, ValueError) as exc:
+        raise _RetryEdit(type(exc).__name__) from exc
     except Exception as e:
         # Не печатаем ответ сервера, заголовки запроса или ключ.
         _ai_set_pause(60, f'ошибка Groq ({type(e).__name__})')
@@ -1170,6 +1267,8 @@ async def _process_publication(media_list, cleaned_text, final_entities, is_albu
     # Под общей блокировкой проверяем дубли и записываем историю ПОСЛЕ успеха.
     # Сравниваем исходник, а не рерайт, чтобы изменение стиля не ломало антидубль.
     async with PUBLISH_LOCK:
+        ref = hashlib.sha256(cleaned_text.encode()).hexdigest()[:8]
+        print(f'[ПОСТ] Источник {source}, метка {ref}, медиа {len(media_list or [])}', flush=True)
         if is_duplicate_post(cleaned_text, media_list=media_list):
             return
         if not cleaned_text and not media_list:
@@ -1182,9 +1281,12 @@ async def _process_publication(media_list, cleaned_text, final_entities, is_albu
             rewritten = await _ai_rewrite(cleaned_text, final_entities, media_list,
                                           original_text, original_entities)
         except Exception as e:
-            print(f'[AI] Сбой редактора ({type(e).__name__}); используется оригинал.', flush=True)
+            print(f'[AI] Сбой редактора ({type(e).__name__}).', flush=True)
             rewritten = None
 
+        if AI_MODE == 'live' and cleaned_text.strip() and rewritten is None:
+            print(f'[ПРОПУСК] {source} / {ref}: нет проверенного рерайта. Оригинал не отправлен.', flush=True)
+            return
         if rewritten is not None:
             if AI_MODE == 'preview':
                 # Обычный пост продолжает выходить. Рерайт виден ТОЛЬКО в логах Render.
@@ -1243,6 +1345,13 @@ async def publish_content(media_list, cleaned_text: str, final_entities, is_albu
             print(f"[FLOOD_WAIT] Ожидание {e.seconds} сек...")
             await asyncio.sleep(e.seconds + 1)
         except Exception as e:
+            if type(e).__name__ not in {'EntityBoundsInvalidError', 'EntitiesTooLongError',
+                                        'MessageEntityInvalidError', 'EntityMentionUserInvalidError'}:
+                print(f'[ОШИБКА] Telegram {type(e).__name__}. Без повторной отправки во избежание дубля.')
+                return False
+            if any(isinstance(entity, types.MessageEntityTextUrl) for entity in final_entities or []):
+                print('[ОШИБКА] Telegram отклонил разметку. Не публикуем без ссылки.')
+                return False
             print(f"[ОШИБКА] Основная отправка не удалась ({e}), пробуем запасной вариант...")
             try:
                 if is_album and media_list:
@@ -1285,6 +1394,7 @@ async def _finalize_album(group_id: int):
     try:
         await asyncio.sleep(ALBUM_DELAY)
         data = albums_cache.pop(group_id, None)
+        album_tasks.pop(group_id, None)
         if not data:
             return
 
@@ -1305,7 +1415,8 @@ async def _finalize_album(group_id: int):
     except Exception as e:
         print(f"[ОШИБКА] Сбой при обработке альбома {group_id}: {e}")
     finally:
-        album_tasks.pop(group_id, None)
+        if album_tasks.get(group_id) is asyncio.current_task():
+            album_tasks.pop(group_id, None)
 
 
 def _is_tracked_chat(event) -> bool:
@@ -1443,7 +1554,7 @@ async def main():
 
     await preload_channels()
     await start_web_server()
-    print(f'[AI] Режим: {AI_MODE}; модель: {GROQ_MODEL}; '
+    print(f'[AI] JoyByte 2.1 | Режим: {AI_MODE}; модель: {GROQ_MODEL}; '
           f'ключ: {"настроен" if GROQ_API_KEY else "отсутствует"}.', flush=True)
     if AI_MODE == 'preview':
         print('[AI] Тестовый режим: рерайты только в Logs Render; канал работает как раньше.', flush=True)
